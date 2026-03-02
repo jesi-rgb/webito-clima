@@ -15,3 +15,5 @@ era5_data_fresh_missing/
 era5_optimized_data/
 trash/
 
+
+.DS_Store
