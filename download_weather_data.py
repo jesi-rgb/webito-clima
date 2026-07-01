@@ -12,6 +12,8 @@ It includes:
 import cdsapi
 import time
 import argparse
+import zipfile
+import functools
 import pandas as pd
 import numpy as np
 from datetime import datetime
@@ -25,6 +27,10 @@ MAX_RETRIES = 3
 INITIAL_RETRY_DELAY = 10
 DATASET = "reanalysis-era5-land-timeseries"
 
+# Fallback dataset for points ERA5-Land does not cover (e.g. tiny ocean
+# islands below the land-sea mask). Full ERA5 has ocean coverage too.
+FALLBACK_DATASET = "reanalysis-era5-single-levels-timeseries"
+
 # Variables to download
 VARIABLES = [
     "2m_temperature",
@@ -33,6 +39,16 @@ VARIABLES = [
     "potential_evaporation",
     "total_evaporation",
     "volumetric_soil_water_layer_2",
+    "total_precipitation",
+]
+
+# Minimal variable set for the ERA5 fallback (used for ocean islands with no
+# ERA5-Land coverage). NOTE: the ERA5 single-levels *timeseries* ARCO subset
+# only serves t2m and tp; soil_temperature_level_2 is silently dropped, so
+# fallback sites end up with empty stl2. That is acceptable here.
+FALLBACK_VARIABLES = [
+    "2m_temperature",
+    "soil_temperature_level_2",
     "total_precipitation",
 ]
 
@@ -54,6 +70,7 @@ def load_coordinates(excel_path):
     """
     print(f"Reading coordinates from: {excel_path}")
     df = pd.read_excel(excel_path)
+    df = normalize_coordinates(df)
     
     # Keep only the first occurrence of each site
     unique_sites = df.drop_duplicates(subset="site", keep="first")
@@ -62,6 +79,38 @@ def load_coordinates(excel_path):
     print(f"Unique sites found: {len(unique_sites)}")
     
     return unique_sites[["site", "latitude", "longitude", "country", "orchardname"]]
+
+
+def normalize_coordinates(df):
+    """
+    Normalize different Excel schemas into the canonical columns expected
+    downstream: site, latitude, longitude, country, orchardname.
+
+    Supports:
+      - The original orchard file (site, latitude, longitude, country, orchardname)
+      - The simple island file (site_id, Island, Archipelago, lat, lon, ...)
+    """
+    # Already in canonical form
+    if {"site", "latitude", "longitude"}.issubset(df.columns):
+        for col in ("country", "orchardname"):
+            if col not in df.columns:
+                df[col] = ""
+        return df
+
+    # Simple island schema: one name + lat/lon per row
+    if {"lat", "lon"}.issubset(df.columns):
+        name_col = "Island" if "Island" in df.columns else "site_id"
+        return pd.DataFrame({
+            "site": df[name_col].astype(str),
+            "latitude": df["lat"],
+            "longitude": df["lon"],
+            "country": df["Archipelago"] if "Archipelago" in df.columns else "",
+            "orchardname": df[name_col].astype(str),
+        })
+
+    raise ValueError(
+        f"Unrecognized coordinate file schema. Columns found: {list(df.columns)}"
+    )
 
 
 def haversine_distance(lat1, lon1, lat2, lon2):
@@ -75,7 +124,7 @@ def haversine_distance(lat1, lon1, lat2, lon2):
     return R * c
 
 
-def generate_candidate_coordinates(original_lat, original_lon, max_distance_km=30):
+def generate_candidate_coordinates(original_lat, original_lon, max_distance_km=200):
     """
     Generate candidate coordinates to test, ordered by distance from original.
     Uses 0.1° grid resolution (~11 km).
@@ -83,7 +132,7 @@ def generate_candidate_coordinates(original_lat, original_lon, max_distance_km=3
     Args:
         original_lat: Original latitude
         original_lon: Original longitude
-        max_distance_km: Maximum distance to search in km (default 30)
+        max_distance_km: Maximum distance to search in km (default 200)
     
     Returns:
         List of (lat, lon, distance_km) tuples, sorted by distance
@@ -119,6 +168,7 @@ def test_coordinate(client, lat, lon, location_id):
     Returns:
         (has_data, temperature_celsius) or (False, None) if no data
     """
+    output_file = Path(f"test_{location_id}_{lat}_{lon}.csv")
     try:
         request = {
             "variable": ["2m_temperature"],
@@ -126,27 +176,32 @@ def test_coordinate(client, lat, lon, location_id):
             "date": ["2020-06-15/2020-06-15"],
             "data_format": "csv",
         }
-        
-        output_file = Path(f"test_{location_id}_{lat}_{lon}.csv")
+
         client.retrieve(DATASET, request).download(str(output_file))
-        
+
+        # The timeseries API may return a ZIP even for a single variable;
+        # normalize it to a plain CSV before reading.
+        merge_timeseries_zip(output_file)
+
         # Check if data exists
         df = pd.read_csv(output_file)
-        output_file.unlink()  # Clean up
-        
+
         if len(df) > 0 and 't2m' in df.columns:
-            temp_value = df['t2m'].iloc[0]
-            if not pd.isna(temp_value):
-                temp_celsius = temp_value - 273.15
+            valid = df['t2m'].dropna()
+            if len(valid) > 0:
+                temp_celsius = valid.iloc[0] - 273.15
                 return True, temp_celsius
-        
+
         return False, None
-        
+
     except Exception:
         return False, None
+    finally:
+        if output_file.exists():
+            output_file.unlink()
 
 
-def find_valid_coordinate(site_info, test_dir, search_radius_km=30):
+def find_valid_coordinate(site_info, test_dir, search_radius_km=200):
     """
     Find a valid coordinate for a location by testing candidates.
     
@@ -199,6 +254,83 @@ def find_valid_coordinate(site_info, test_dir, search_radius_km=30):
     return None
 
 
+def merge_timeseries_zip(output_file):
+    """
+    The CDS timeseries API returns a ZIP (named *.csv) containing one CSV per
+    variable group, each with columns [valid_time, <var>, latitude, longitude].
+
+    This merges them into a single real CSV on valid_time so the aggregation
+    step (which expects one file with t2m/stl2/tp/... columns) can read it.
+    """
+    output_file = Path(output_file)
+
+    # Already a plain CSV (or empty) -> nothing to do
+    if not zipfile.is_zipfile(output_file):
+        return
+
+    merged = None
+    with zipfile.ZipFile(output_file) as zf:
+        for name in zf.namelist():
+            if not name.lower().endswith(".csv"):
+                continue
+            with zf.open(name) as fh:
+                df = pd.read_csv(fh)
+            if "valid_time" not in df.columns:
+                continue
+            if merged is None:
+                merged = df
+            else:
+                # Bring in only the new variable columns to avoid dup lat/lon
+                value_cols = [
+                    c for c in df.columns
+                    if c not in ("valid_time", "latitude", "longitude")
+                ]
+                merged = merged.merge(
+                    df[["valid_time"] + value_cols], on="valid_time", how="outer"
+                )
+
+    if merged is None:
+        return
+
+    merged = merged.sort_values("valid_time")
+    merged.to_csv(output_file, index=False)
+
+
+def is_empty_data(output_file):
+    """
+    Check whether a downloaded timeseries file contains no usable data.
+
+    ERA5-Land only has values over land. For points that fall on an ocean grid
+    cell the API still returns a valid CSV, but every science value is NaN.
+    Such a download "succeeds" yet is useless, so we treat it as empty and let
+    the grid search relocate the point to the nearest valid land cell.
+
+    Returns:
+        True if the file is missing, unreadable, or all science values are NaN.
+    """
+    output_file = Path(output_file)
+    if not output_file.exists():
+        return True
+
+    try:
+        df = pd.read_csv(output_file)
+    except Exception:
+        return True
+
+    if len(df) == 0:
+        return True
+
+    science_cols = [
+        c for c in df.columns
+        if c not in ("valid_time", "time", "date", "latitude", "longitude")
+    ]
+    if not science_cols:
+        return True
+
+    # Empty if not a single science value is present across the whole series
+    return df[science_cols].notna().to_numpy().sum() == 0
+
+
 def download_with_retry(client, dataset, request, output_file, max_retries=MAX_RETRIES):
     """
     Download data with exponential backoff retry logic.
@@ -209,6 +341,7 @@ def download_with_retry(client, dataset, request, output_file, max_retries=MAX_R
     for attempt in range(max_retries):
         try:
             client.retrieve(dataset, request).download(str(output_file))
+            merge_timeseries_zip(output_file)
             return True
         except Exception as e:
             error_msg = str(e)
@@ -263,12 +396,14 @@ def download_site_data(site_info, start_year, end_year, output_dir, delay=3,
     # Check for coordinate adjustment metadata
     adjustment_file = site_dir / "coordinate_adjustment.txt"
     
-    # Skip if file already exists
+    # Skip if file already exists AND actually contains data
     if output_file.exists() and skip_existing:
-        print(f"[{site_name}] File already exists. Skipping...")
-        with progress_lock:
-            completed_count += 1
-        return True
+        if not is_empty_data(output_file):
+            print(f"[{site_name}] File already exists. Skipping...")
+            with progress_lock:
+                completed_count += 1
+            return True
+        print(f"[{site_name}] Existing file is empty (all NaN). Re-downloading...")
     
     # Initialize CDS API client
     client = cdsapi.Client()
@@ -284,10 +419,16 @@ def download_site_data(site_info, start_year, end_year, output_dir, delay=3,
     print(f"[{site_name}] Downloading full timeseries ({start_year}-{end_year})...")
     
     success = download_with_retry(client, DATASET, request, output_file)
-    
-    # If failed and search is enabled, try to find valid coordinates
+
+    # A download can "succeed" but return an all-NaN file (e.g. ocean grid
+    # cell for ERA5-Land). Treat that as a failure so the grid search runs.
+    if success and is_empty_data(output_file):
+        print(f"[{site_name}] Download returned no usable data (all NaN).")
+        success = False
+
+    # If failed/empty and search is enabled, try to find valid coordinates
     if not success and search_valid_coords:
-        print(f"[{site_name}] Download failed. Searching for valid coordinates...")
+        print(f"[{site_name}] Searching for valid coordinates...")
         
         test_dir = output_dir / "_coordinate_tests"
         test_dir.mkdir(exist_ok=True)
@@ -304,6 +445,11 @@ def download_site_data(site_info, start_year, end_year, output_dir, delay=3,
             
             print(f"[{site_name}] Retrying with adjusted coordinates...")
             success = download_with_retry(client, DATASET, request, output_file)
+
+            # Guard against the relocated point also being empty
+            if success and is_empty_data(output_file):
+                print(f"[{site_name}] Adjusted coordinates still returned no data.")
+                success = False
             
             if success:
                 # Save adjustment info
@@ -312,7 +458,34 @@ def download_site_data(site_info, start_year, end_year, output_dir, delay=3,
                     f.write(f"Adjusted: ({lat:.6f}, {lon:.6f})\n")
                     f.write(f"Distance: {adjustment_km} km\n")
                 print(f"[{site_name}] ✓ Success with adjusted coordinates!")
-    
+
+    # Final fallback: ERA5-Land has no data for some isolated ocean islands.
+    # Retry the ORIGINAL coordinates against full ERA5, which covers oceans.
+    if not success:
+        orig_lat = site_info["latitude"]
+        orig_lon = site_info["longitude"]
+        print(f"[{site_name}] No ERA5-Land data. Falling back to full ERA5...")
+
+        fallback_request = {
+            "variable": FALLBACK_VARIABLES,
+            "location": {"longitude": orig_lon, "latitude": orig_lat},
+            "date": [f"{start_year}-01-01/{end_year}-12-31"],
+            "data_format": "csv",
+        }
+        success = download_with_retry(
+            client, FALLBACK_DATASET, fallback_request, output_file
+        )
+
+        if success and is_empty_data(output_file):
+            print(f"[{site_name}] Full ERA5 also returned no data.")
+            success = False
+
+        if success:
+            with open(adjustment_file, 'w') as f:
+                f.write(f"Original: ({orig_lat:.6f}, {orig_lon:.6f})\n")
+                f.write(f"Source: {FALLBACK_DATASET} (ERA5-Land had no coverage)\n")
+            print(f"[{site_name}] ✓ Success with full ERA5 fallback!")
+
     with progress_lock:
         completed_count += 1
         if success:

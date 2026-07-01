@@ -56,15 +56,23 @@ def aggregate_data(args):
     # Build arguments for aggregate script
     agg_args = [
         "--input-dir", args.output_dir,
+        "--daily-output", args.daily_output,
         "--monthly-output", args.monthly_output,
         "--yearly-output", args.yearly_output,
     ]
     
-    if args.monthly_only:
+    if args.daily_only:
+        agg_args.append("--daily")
+    elif args.monthly_only:
         agg_args.append("--monthly")
     elif args.yearly_only:
         agg_args.append("--yearly")
-    # If neither specified, both will run (default behavior)
+    elif args.daily:
+        # Add daily alongside the default monthly + yearly
+        agg_args.append("--daily")
+        agg_args.append("--monthly")
+        agg_args.append("--yearly")
+    # If none specified, monthly + yearly will run (default behavior)
     
     # Override sys.argv and run
     sys.argv = ["aggregate_data.py"] + agg_args
@@ -169,6 +177,12 @@ Examples:
         help="Input directory with downloaded data (default: era5_data_fresh)"
     )
     agg_parser.add_argument(
+        "--daily-output",
+        type=str,
+        default="era5_aggregated_daily.csv",
+        help="Output file for daily data (default: era5_aggregated_daily.csv)"
+    )
+    agg_parser.add_argument(
         "--monthly-output",
         type=str,
         default="era5_aggregated_monthly.csv",
@@ -179,6 +193,16 @@ Examples:
         type=str,
         default="era5_aggregated_yearly.csv",
         help="Output file for yearly data (default: era5_aggregated_yearly.csv)"
+    )
+    agg_parser.add_argument(
+        "--daily",
+        action="store_true",
+        help="Add daily aggregation alongside the default monthly + yearly"
+    )
+    agg_parser.add_argument(
+        "--daily-only",
+        action="store_true",
+        help="Only generate daily aggregation"
     )
     agg_parser.add_argument(
         "--monthly-only",
@@ -241,6 +265,12 @@ Examples:
         help="Search for valid coordinates if download fails (default: True)"
     )
     full_parser.add_argument(
+        "--daily-output",
+        type=str,
+        default="era5_aggregated_daily.csv",
+        help="Output file for daily data"
+    )
+    full_parser.add_argument(
         "--monthly-output",
         type=str,
         default="era5_aggregated_monthly.csv",
@@ -251,6 +281,16 @@ Examples:
         type=str,
         default="era5_aggregated_yearly.csv",
         help="Output file for yearly data"
+    )
+    full_parser.add_argument(
+        "--daily",
+        action="store_true",
+        help="Add daily aggregation alongside the default monthly + yearly"
+    )
+    full_parser.add_argument(
+        "--daily-only",
+        action="store_true",
+        help="Only generate daily aggregation"
     )
     full_parser.add_argument(
         "--monthly-only",
